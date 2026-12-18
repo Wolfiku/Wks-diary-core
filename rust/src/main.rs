@@ -9,11 +9,14 @@
 //! custom X-API-KEY header and therefore triggers a CORS preflight).
 //!
 //! Endpoints:
+//!   GET  /health    -> {"status": "ok"}
 //!   GET  /version   -> current {hash, updated_at, size, version}
-//!   GET  /pull       -> streams current vault.wks (encrypted)
-//!   POST /push        -> multipart "file" (+ "expected_base_hash", "device_name")
-//!   GET  /history     -> full commit-style log, newest first
-//!   POST /restore     -> JSON {"hash": "<hash>"}
+//!   GET  /pull      -> streams current vault.wks (encrypted) + X-Vault-Hash header
+//!   POST /commit    -> multipart "file" (optional) + "deletes" (JSON array), "expected_base_hash", "device_name", "message"
+//!   POST /push      -> alias for POST /commit (additive merge, never deletes missing files)
+//!   POST /delete    -> JSON {"paths": [...], "expected_base_hash": "...", "device_name": "...", "message": "..."}
+//!   GET  /history   -> full commit-style log, newest first
+//!   POST /restore   -> JSON {"hash": "<hash>"}
 //!
 //! .env next to the binary -- see env.example.txt for all options.
 
@@ -293,41 +296,6 @@ struct Seg {
     content: Vec<String>,
 }
 
-fn build_segments(base_lines: &[&str], other_lines: &[&str]) -> Vec<Seg> {
-    let diff = TextDiff::from_slices(base_lines, other_lines);
-    let mut segs = Vec::new();
-    let mut pending: Vec<String> = Vec::new();
-
-    for op in diff.ops() {
-        let old_range = op.old_range();
-        let new_range = op.new_range();
-        let content: Vec<String> = other_lines[new_range.clone()].iter().map(|s| s.to_string()).collect();
-
-        if old_range.start == old_range.end {
-            pending.extend(content);
-            continue;
-        }
-
-        let tag = if old_range.len() == new_range.len() && content == base_lines[old_range.clone()] {
-            SegTag::Equal
-        } else {
-            SegTag::Changed
-        };
-        let mut seg_content = std::mem::take(&mut pending);
-        seg_content.extend(content);
-        segs.push(Seg { end: old_range.end, tag, content: seg_content });
-    }
-
-    if !pending.is_empty() {
-        if let Some(last) = segs.last_mut() {
-            last.content.extend(pending);
-        } else {
-            segs.push(Seg { end: base_lines.len(), tag: SegTag::Changed, content: pending });
-        }
-    }
-    segs
-}
-
 /// Returns Some((merged_bytes, had_conflict)) for text content with a real
 /// common ancestor, or None if the caller should fall back to a whole-file
 /// conflict marker (binary content, or no shared ancestor to diff against).
@@ -344,19 +312,64 @@ fn merge_lines_3way(base: &[u8], remote: &[u8], incoming: &[u8]) -> Option<(Vec<
         return None;
     }
 
-    let r_segs = build_segments(&base_lines, &remote_lines);
-    let i_segs = build_segments(&base_lines, &incoming_lines);
-    if r_segs.is_empty() || i_segs.is_empty() {
-        return None;
-    }
+    // Track pure insertions at gaps 0..=base_len separately from line edits
+    // so inserting at the top and appending at the bottom never collide.
+    let extract_slots = |other_lines: &[&str]| -> (Vec<Vec<String>>, Vec<Seg>) {
+        let diff = TextDiff::from_slices(&base_lines, other_lines);
+        let mut inserts = vec![Vec::<String>::new(); base_lines.len() + 1];
+        let mut segs = Vec::new();
+        for op in diff.ops() {
+            let old_range = op.old_range();
+            let new_range = op.new_range();
+            let content: Vec<String> = other_lines[new_range.clone()].iter().map(|s| s.to_string()).collect();
+            if old_range.start == old_range.end {
+                inserts[old_range.start].extend(content);
+                continue;
+            }
+            let is_equal = old_range.len() == new_range.len() && content == base_lines[old_range.clone()];
+            if is_equal {
+                for (offset, line) in content.into_iter().enumerate() {
+                    segs.push(Seg { end: old_range.start + offset + 1, tag: SegTag::Equal, content: vec![line] });
+                }
+            } else {
+                segs.push(Seg { end: old_range.end, tag: SegTag::Changed, content });
+            }
+        }
+        (inserts, segs)
+    };
+
+    let (r_ins, r_segs) = extract_slots(&remote_lines);
+    let (i_ins, i_segs) = extract_slots(&incoming_lines);
 
     let mut result: Vec<String> = Vec::new();
     let mut had_conflict = false;
+    let push_insert_gap = |gap: usize, out: &mut Vec<String>, conflict: &mut bool| {
+        let ri = &r_ins[gap];
+        let ii = &i_ins[gap];
+        if ri.is_empty() && ii.is_empty() {
+            return;
+        }
+        if ri == ii || ii.is_empty() {
+            out.extend(ri.iter().cloned());
+        } else if ri.is_empty() {
+            out.extend(ii.iter().cloned());
+        } else {
+            *conflict = true;
+            out.push("<<<<<<< remote\n".to_string());
+            out.extend(ri.iter().cloned());
+            out.push("=======\n".to_string());
+            out.extend(ii.iter().cloned());
+            out.push(">>>>>>> incoming\n".to_string());
+        }
+    };
+
     let (mut ir, mut ii) = (0usize, 0usize);
     let mut pos = 0usize;
     let base_len = base_lines.len();
 
     while pos < base_len {
+        push_insert_gap(pos, &mut result, &mut had_conflict);
+
         let mut r_end_idx = ir;
         let mut i_end_idx = ii;
         loop {
@@ -409,85 +422,132 @@ fn merge_lines_3way(base: &[u8], remote: &[u8], incoming: &[u8]) -> Option<(Vec<
                 result.push(">>>>>>> incoming\n".to_string());
             }
         }
+
+        // Also flush any pure insertions strictly inside (pos..end)
+        for mid in (pos + 1)..end {
+            push_insert_gap(mid, &mut result, &mut had_conflict);
+        }
         pos = end;
     }
 
+    push_insert_gap(base_len, &mut result, &mut had_conflict);
     Some((result.join("").into_bytes(), had_conflict))
 }
 
 /* ------------------------------------------------------------------ */
-/* File-level three-way merge (uses line-level merge where possible)   */
+/* Additive commit merge (missing files are NEVER implicitly deleted)  */
 /* ------------------------------------------------------------------ */
 
-struct MergeResult {
+fn is_safe_rel_path(path: &str) -> bool {
+    if path.is_empty() || path.starts_with('/') || path.starts_with('\\') || path.contains('\0') || path.contains('\\') {
+        return false;
+    }
+    path.split('/').all(|seg| !seg.is_empty() && seg != "." && seg != "..")
+}
+
+struct CommitMergeResult {
     merged: FileMap,
+    added: Vec<String>,
+    modified: Vec<String>,
+    deleted: Vec<String>,
+    kept: Vec<String>,
     conflicts: Vec<String>,
 }
 
-fn three_way_merge(base: &FileMap, remote: &FileMap, incoming: &FileMap) -> MergeResult {
+/// Merges `incoming` additions/edits and explicit `deletes` into `remote`.
+/// Any file present in `remote` but missing from `incoming` is ALWAYS kept
+/// unless its path is explicitly listed in `deletes`.
+/// If a file targeted for deletion was modified since `base` (or `base` is
+/// missing), it is kept and reported as a conflict rather than discarded.
+fn additive_commit_merge(
+    base: Option<&FileMap>,
+    remote: &FileMap,
+    incoming: &FileMap,
+    deletes: &HashSet<String>,
+) -> CommitMergeResult {
     let mut keys: HashSet<&String> = HashSet::new();
-    keys.extend(base.keys());
     keys.extend(remote.keys());
     keys.extend(incoming.keys());
+    keys.extend(deletes.iter());
 
     let mut merged = FileMap::new();
+    let mut added = Vec::new();
+    let mut modified = Vec::new();
+    let mut deleted = Vec::new();
+    let mut kept = Vec::new();
     let mut conflicts = Vec::new();
 
     for key in keys {
-        let b = base.get(key);
+        let b = base.and_then(|m| m.get(key));
         let r = remote.get(key);
         let i = incoming.get(key);
+        let del = deletes.contains(key);
 
-        match (b, r, i) {
-            (_, Some(rv), Some(iv)) if rv == iv => {
-                merged.insert(key.clone(), rv.clone());
-            }
-            (Some(bv), Some(rv), Some(iv)) if bv == rv && bv != iv => {
-                merged.insert(key.clone(), iv.clone());
-            }
-            (Some(bv), Some(rv), Some(iv)) if bv == iv && bv != rv => {
-                merged.insert(key.clone(), rv.clone());
-            }
-            (None, None, Some(iv)) => {
-                merged.insert(key.clone(), iv.clone());
-            }
-            (None, Some(rv), None) => {
-                merged.insert(key.clone(), rv.clone());
-            }
-            (Some(bv), None, Some(iv)) if bv == iv => { /* deleted remotely, keep deleted */ }
-            (Some(bv), Some(rv), None) if bv == rv => { /* deleted incoming, keep deleted */ }
-            (Some(_), None, None) => { /* stays deleted */ }
-            (b_opt, Some(rv), Some(iv)) => {
-                let line_merge = b_opt.and_then(|bv| merge_lines_3way(bv, rv, iv));
-                if let Some((content, had_conflict)) = line_merge {
-                    merged.insert(key.clone(), content);
-                    if had_conflict {
-                        conflicts.push(key.clone());
-                    }
+        if del && i.is_none() {
+            if let Some(rv) = r {
+                if b == Some(rv) {
+                    deleted.push(key.clone());
                 } else {
-                    let mut c = Vec::new();
-                    c.extend_from_slice(b"<<<<<<< remote (server)\n");
-                    c.extend_from_slice(rv);
-                    c.extend_from_slice(b"\n=======\n");
-                    c.extend_from_slice(iv);
-                    c.extend_from_slice(b"\n>>>>>>> incoming (push)\n");
-                    merged.insert(key.clone(), c);
-                    conflicts.push(key.clone());
+                    merged.insert(key.clone(), rv.clone());
+                    kept.push(key.clone());
+                    conflicts.push(format!("{key} (delete requested, but modified or no base on server)"));
                 }
             }
-            (Some(_), None, Some(iv)) => {
+            continue;
+        }
+
+        match (r, i) {
+            (None, Some(iv)) => {
                 merged.insert(key.clone(), iv.clone());
-                conflicts.push(format!("{key} (deleted on server, edited in push)"));
+                added.push(key.clone());
             }
-            (Some(_), Some(rv), None) => {
+            (Some(rv), None) => {
                 merged.insert(key.clone(), rv.clone());
-                conflicts.push(format!("{key} (deleted in push, edited on server)"));
+                kept.push(key.clone());
             }
-            _ => {}
+            (Some(rv), Some(iv)) if rv == iv => {
+                merged.insert(key.clone(), rv.clone());
+                kept.push(key.clone());
+            }
+            (Some(rv), Some(iv)) => {
+                if b == Some(rv) {
+                    merged.insert(key.clone(), iv.clone());
+                    modified.push(key.clone());
+                } else if b == Some(iv) {
+                    merged.insert(key.clone(), rv.clone());
+                    kept.push(key.clone());
+                } else {
+                    let line_merge = b.and_then(|bv| merge_lines_3way(bv, rv, iv));
+                    if let Some((content, had_conflict)) = line_merge {
+                        merged.insert(key.clone(), content);
+                        modified.push(key.clone());
+                        if had_conflict {
+                            conflicts.push(key.clone());
+                        }
+                    } else {
+                        let mut c = Vec::new();
+                        c.extend_from_slice(b"<<<<<<< remote (server)\n");
+                        c.extend_from_slice(rv);
+                        c.extend_from_slice(b"\n=======\n");
+                        c.extend_from_slice(iv);
+                        c.extend_from_slice(b"\n>>>>>>> incoming (commit)\n");
+                        merged.insert(key.clone(), c);
+                        modified.push(key.clone());
+                        conflicts.push(key.clone());
+                    }
+                }
+            }
+            (None, None) => {}
         }
     }
 
-    MergeResult { merged, conflicts }
+    added.sort();
+    modified.sort();
+    deleted.sort();
+    kept.sort();
+    conflicts.sort();
+
+    CommitMergeResult { merged, added, modified, deleted, kept, conflicts }
 }
 
 /* ------------------------------------------------------------------ */
@@ -603,12 +663,6 @@ fn validate_map(map: &FileMap) -> serde_json::Value {
     })
 }
 
-fn validate_blob(key: &[u8; 32], blob: &[u8]) -> Option<serde_json::Value> {
-    let zip_bytes = decrypt(key, blob).ok()?;
-    let map = zip_to_map(&zip_bytes).ok()?;
-    Some(validate_map(&map))
-}
-
 /* ------------------------------------------------------------------ */
 /* Meta + version log (history / restore / retention)                */
 /* ------------------------------------------------------------------ */
@@ -627,9 +681,11 @@ struct LogEntry {
     hash: String,
     size: u64,
     updated_at: String,
-    mode: String, // "initial" | "fast-forward" | "merged" | "restore"
+    mode: String, // "initial" | "commit" | "commit-merged" | "delete" | "restore"
     #[serde(default = "default_device_name")]
     device_name: String,
+    #[serde(default)]
+    message: String,
     #[serde(default)]
     pruned: bool,
 }
@@ -769,6 +825,7 @@ async fn load_state(storage: &Path, history: &Path) -> Result<(Meta, Vec<LogEntr
                     updated_at: meta.updated_at.clone().unwrap(),
                     mode: "recovered".to_string(),
                     device_name: "server-recovery".to_string(),
+                    message: String::new(),
                     pruned: false,
                 });
                 atomic_write(&log_path, serde_json::to_string_pretty(&log)?.as_bytes()).await?;
@@ -782,7 +839,15 @@ async fn load_state(storage: &Path, history: &Path) -> Result<(Meta, Vec<LogEntr
 /// Makes `blob` the current version: vault.wks, then meta.json, then log.json,
 /// each written atomically. Callers must have archived the previous current
 /// blob (and the incoming one) beforehand.
-async fn commit_version(storage: &Path, meta: &Meta, mut log: Vec<LogEntry>, blob: &[u8], mode: &str, device: &str) -> Result<Meta> {
+async fn commit_version(
+    storage: &Path,
+    meta: &Meta,
+    mut log: Vec<LogEntry>,
+    blob: &[u8],
+    mode: &str,
+    device: &str,
+    message: &str,
+) -> Result<Meta> {
     let hash = sha256_hex(blob);
     atomic_write(&storage.join("vault.wks"), blob).await?;
     let new_meta = Meta {
@@ -799,6 +864,7 @@ async fn commit_version(storage: &Path, meta: &Meta, mut log: Vec<LogEntry>, blo
         updated_at: new_meta.updated_at.clone().unwrap(),
         mode: mode.to_string(),
         device_name: device.to_string(),
+        message: message.to_string(),
         pruned: false,
     });
     atomic_write(&storage.join("log.json"), serde_json::to_string_pretty(&log)?.as_bytes()).await?;
@@ -957,18 +1023,30 @@ async fn history_handler(State(state): State<Arc<AppState>>, headers: HeaderMap)
     }
 }
 
+async fn health_handler() -> Response {
+    (StatusCode::OK, Json(serde_json::json!({"status": "ok"}))).into_response()
+}
+
 async fn pull_handler(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
     if let Err(e) = check_auth(&state, &headers) {
         return e;
     }
+    let _guard = state.lock.lock().await;
     let current = state.cfg.storage_dir.join("vault.wks");
     match fs::read(&current).await {
-        Ok(data) => (
-            StatusCode::OK,
-            [("content-type", "application/octet-stream"), ("content-disposition", "attachment; filename=\"vault.wks\"")],
-            data,
-        )
-            .into_response(),
+        Ok(data) => {
+            let hash = sha256_hex(&data);
+            (
+                StatusCode::OK,
+                [
+                    ("content-type", "application/octet-stream".to_string()),
+                    ("content-disposition", "attachment; filename=\"vault.wks\"".to_string()),
+                    ("x-vault-hash", hash),
+                ],
+                data,
+            )
+                .into_response()
+        }
         Err(_) => (StatusCode::NOT_FOUND, Json(serde_json::json!({"error": "no vault stored yet"}))).into_response(),
     }
 }
@@ -1032,13 +1110,171 @@ async fn restore_handler(
         }
     }
 
-    match commit_version(storage, &meta, log, &target_blob, "restore", "server-restore").await {
+    match commit_version(storage, &meta, log, &target_blob, "restore", "server-restore", "").await {
         Ok(new_meta) => Json(serde_json::json!({"status": "ok", "mode": "restore", "meta": new_meta})).into_response(),
         Err(e) => server_error(e),
     }
 }
 
-async fn push_handler(State(state): State<Arc<AppState>>, headers: HeaderMap, mut multipart: Multipart) -> Response {
+async fn apply_additive_commit(
+    state: &AppState,
+    uploaded: Option<Bytes>,
+    incoming_map: FileMap,
+    deletes: HashSet<String>,
+    expected_base_hash: Option<String>,
+    device_name: &str,
+    message: &str,
+    default_mode: &str,
+) -> Response {
+    let _guard = state.lock.lock().await;
+
+    let storage = &state.cfg.storage_dir;
+    let history = &state.cfg.history_dir;
+    let current_path = storage.join("vault.wks");
+    let (meta, log) = match load_state(storage, history).await {
+        Ok(v) => v,
+        Err(e) => return server_error(e),
+    };
+
+    if let Some(ref raw) = uploaded {
+        let incoming_hash = sha256_hex(raw);
+        // Archive raw upload before merging so nothing sent by a device can ever be lost.
+        if let Err(e) = archive_blob(history, &incoming_hash, raw).await {
+            return server_error(e);
+        }
+    }
+
+    let Some(current_hash) = meta.hash.clone() else {
+        if incoming_map.is_empty() && !deletes.is_empty() {
+            return (
+                StatusCode::NOT_FOUND,
+                Json(serde_json::json!({"error": "no vault stored yet"})),
+            )
+                .into_response();
+        }
+        let initial_blob = match uploaded {
+            Some(ref raw) => raw.to_vec(),
+            None => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(serde_json::json!({"error": "no 'file' field"})),
+                )
+                    .into_response();
+            }
+        };
+        let mut added: Vec<String> = incoming_map.keys().cloned().collect();
+        added.sort();
+        return match commit_version(storage, &meta, log, &initial_blob, "initial", device_name, message).await {
+            Ok(new_meta) => {
+                let validation = validate_map(&incoming_map);
+                Json(serde_json::json!({
+                    "status": "ok",
+                    "mode": "initial",
+                    "added": added,
+                    "modified": [],
+                    "deleted": [],
+                    "kept": [],
+                    "conflicts": [],
+                    "meta": new_meta,
+                    "validation": validation
+                }))
+                .into_response()
+            }
+            Err(e) => server_error(e),
+        };
+    };
+
+    // Archive the current version before replacing it; abort if that fails.
+    let remote_blob = match fs::read(&current_path).await {
+        Ok(b) => b,
+        Err(e) => return server_error(e),
+    };
+    if let Err(e) = archive_blob(history, &current_hash, &remote_blob).await {
+        return server_error(e);
+    }
+
+    // Load optional base snapshot for three-way line-level merge & safe deletes.
+    let base_blob_opt = if let Some(ref base_hash) = expected_base_hash {
+        if base_hash.is_empty() || !base_hash.chars().all(|c| c.is_ascii_hexdigit()) {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({"error": "invalid expected_base_hash"})),
+            )
+                .into_response();
+        }
+        if base_hash == &current_hash {
+            Some(remote_blob.clone())
+        } else {
+            fs::read(history.join(format!("{base_hash}.wks"))).await.ok()
+        }
+    } else {
+        None
+    };
+
+    let merge_computation = (|| -> Result<(Vec<u8>, CommitMergeResult)> {
+        let remote_zip = decrypt(&state.cfg.vault_key, &remote_blob)?;
+        let remote_map = zip_to_map(&remote_zip)?;
+        let base_map = match base_blob_opt {
+            Some(ref b) => {
+                let z = decrypt(&state.cfg.vault_key, b)?;
+                Some(zip_to_map(&z)?)
+            }
+            None => None,
+        };
+        let merge = additive_commit_merge(base_map.as_ref(), &remote_map, &incoming_map, &deletes);
+        let merged_zip = map_to_zip(&merge.merged)?;
+        let merged_blob = encrypt(&state.cfg.vault_key, &merged_zip)?;
+        Ok((merged_blob, merge))
+    })();
+
+    let (merged_blob, merge) = match merge_computation {
+        Ok(v) => v,
+        Err(e) => return server_error(e),
+    };
+
+    if merge.added.is_empty() && merge.modified.is_empty() && merge.deleted.is_empty() {
+        let validation = validate_map(&merge.merged);
+        return Json(serde_json::json!({
+            "status": "ok",
+            "mode": "no-op",
+            "added": [],
+            "modified": [],
+            "deleted": [],
+            "kept": merge.kept,
+            "conflicts": merge.conflicts,
+            "meta": meta,
+            "validation": validation
+        }))
+        .into_response();
+    }
+
+    let mode = if !merge.conflicts.is_empty() || (expected_base_hash.is_some() && expected_base_hash.as_deref() != Some(current_hash.as_str())) {
+        "commit-merged"
+    } else {
+        default_mode
+    };
+
+    let new_meta = match commit_version(storage, &meta, log, &merged_blob, mode, device_name, message).await {
+        Ok(m) => m,
+        Err(e) => return server_error(e),
+    };
+    let validation = validate_map(&merge.merged);
+
+    Json(serde_json::json!({
+        "status": if merge.conflicts.is_empty() { "ok" } else { "merged" },
+        "mode": mode,
+        "added": merge.added,
+        "modified": merge.modified,
+        "deleted": merge.deleted,
+        "kept": merge.kept,
+        "conflicts": merge.conflicts,
+        "meta": new_meta,
+        "validation": validation
+    }))
+    .into_response()
+}
+
+async fn commit_handler(State(state): State<Arc<AppState>>, headers: HeaderMap, mut multipart: Multipart) -> Response {
     if let Err(e) = check_auth(&state, &headers) {
         return e;
     }
@@ -1046,7 +1282,8 @@ async fn push_handler(State(state): State<Arc<AppState>>, headers: HeaderMap, mu
     let mut file_bytes: Option<Bytes> = None;
     let mut expected_base_hash: Option<String> = None;
     let mut device_name = default_device_name();
-    let mut force = false;
+    let mut message = String::new();
+    let mut deletes_raw: Option<String> = None;
 
     while let Ok(Some(field)) = multipart.next_field().await {
         match field.name().unwrap_or("") {
@@ -1054,7 +1291,14 @@ async fn push_handler(State(state): State<Arc<AppState>>, headers: HeaderMap, mu
             "expected_base_hash" => {
                 expected_base_hash = field.text().await.ok().map(|t| t.trim().to_string()).filter(|t| !t.is_empty())
             }
-            "force" => force = field.text().await.map(|t| t.trim() == "yes").unwrap_or(false),
+            "deletes" => {
+                deletes_raw = field.text().await.ok().map(|t| t.trim().to_string()).filter(|t| !t.is_empty())
+            }
+            "message" => {
+                if let Ok(t) = field.text().await {
+                    message = t.trim().to_string();
+                }
+            }
             "device_name" => {
                 if let Ok(t) = field.text().await {
                     if !t.trim().is_empty() {
@@ -1066,138 +1310,109 @@ async fn push_handler(State(state): State<Arc<AppState>>, headers: HeaderMap, mu
         }
     }
 
-    let Some(uploaded) = file_bytes else {
-        return (StatusCode::BAD_REQUEST, Json(serde_json::json!({"error": "no 'file' field"}))).into_response();
+    let deletes: HashSet<String> = match deletes_raw {
+        None => HashSet::new(),
+        Some(raw) => match serde_json::from_str::<Vec<String>>(&raw) {
+            Ok(list) => {
+                for p in &list {
+                    if !is_safe_rel_path(p) {
+                        return (
+                            StatusCode::BAD_REQUEST,
+                            Json(serde_json::json!({"error": format!("invalid delete path: {p}")})),
+                        )
+                            .into_response();
+                    }
+                }
+                list.into_iter().collect()
+            }
+            Err(e) => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(serde_json::json!({"error": format!("invalid 'deletes' JSON array: {e}")})),
+                )
+                    .into_response();
+            }
+        },
     };
-    if uploaded.len() > state.cfg.max_bytes {
-        return (StatusCode::PAYLOAD_TOO_LARGE, Json(serde_json::json!({"error": "over size limit"}))).into_response();
-    }
 
-    // Refuse blobs that can't be read with our key: they would become the current
-    // version and make every later merge/restore of the vault fail.
-    if decrypt(&state.cfg.vault_key, &uploaded).ok().and_then(|z| zip_to_map(&z).ok()).is_none() {
+    if file_bytes.is_none() && deletes.is_empty() {
         return (
             StatusCode::BAD_REQUEST,
-            Json(serde_json::json!({"error": "upload is not a valid vault archive for this server's vault key; nothing was stored"})),
+            Json(serde_json::json!({"error": "provide a 'file' field and/or a non-empty 'deletes' array"})),
         )
             .into_response();
     }
 
-    let _guard = state.lock.lock().await;
-
-    let storage = &state.cfg.storage_dir;
-    let history = &state.cfg.history_dir;
-    let current_path = storage.join("vault.wks");
-    let (meta, log) = match load_state(storage, history).await {
-        Ok(v) => v,
-        Err(e) => return server_error(e),
-    };
-
-    let incoming_hash = sha256_hex(&uploaded);
-
-    // Every upload is kept in history before anything else happens, so even a bad
-    // merge can never lose what a device sent.
-    if let Err(e) = archive_blob(history, &incoming_hash, &uploaded).await {
-        return server_error(e);
-    }
-
-    let Some(current_hash) = meta.hash.clone() else {
-        return match commit_version(storage, &meta, log, &uploaded, "initial", &device_name).await {
-            Ok(new_meta) => {
-                let validation = validate_blob(&state.cfg.vault_key, &uploaded);
-                Json(serde_json::json!({"status": "ok", "mode": "initial", "meta": new_meta, "validation": validation})).into_response()
-            }
-            Err(e) => server_error(e),
+    let incoming_map = if let Some(ref uploaded) = file_bytes {
+        if uploaded.len() > state.cfg.max_bytes {
+            return (StatusCode::PAYLOAD_TOO_LARGE, Json(serde_json::json!({"error": "over size limit"}))).into_response();
+        }
+        let Some(map) = decrypt(&state.cfg.vault_key, uploaded).ok().and_then(|z| zip_to_map(&z).ok()) else {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({"error": "upload is not a valid vault archive for this server's vault key; nothing was stored"})),
+            )
+                .into_response();
         };
-    };
-
-    if incoming_hash == current_hash {
-        let validation = validate_blob(&state.cfg.vault_key, &uploaded);
-        return Json(serde_json::json!({"status": "ok", "mode": "no-op", "meta": meta, "validation": validation})).into_response();
-    }
-
-    // Archive the current version before it can be replaced; abort if that fails.
-    let remote_blob = match fs::read(&current_path).await {
-        Ok(b) => b,
-        Err(e) => return server_error(e),
-    };
-    if let Err(e) = archive_blob(history, &current_hash, &remote_blob).await {
-        return server_error(e);
-    }
-
-    let fast_forward = expected_base_hash.as_deref() == Some(current_hash.as_str());
-    if fast_forward || (expected_base_hash.is_none() && force) {
-        let mode = if fast_forward { "fast-forward" } else { "forced-overwrite" };
-        return match commit_version(storage, &meta, log, &uploaded, mode, &device_name).await {
-            Ok(new_meta) => {
-                let validation = validate_blob(&state.cfg.vault_key, &uploaded);
-                Json(serde_json::json!({"status": "ok", "mode": mode, "meta": new_meta, "validation": validation})).into_response()
+        for path in map.keys() {
+            if !is_safe_rel_path(path) {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(serde_json::json!({"error": format!("invalid path in archive: {path}")})),
+                )
+                    .into_response();
             }
-            Err(e) => server_error(e),
-        };
+        }
+        map
+    } else {
+        FileMap::new()
+    };
+
+    apply_additive_commit(&state, file_bytes, incoming_map, deletes, expected_base_hash, &device_name, &message, "commit").await
+}
+
+#[derive(Deserialize)]
+struct DeleteRequest {
+    paths: Vec<String>,
+    expected_base_hash: Option<String>,
+    #[serde(default = "default_device_name")]
+    device_name: String,
+    #[serde(default)]
+    message: String,
+}
+
+async fn delete_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(req): Json<DeleteRequest>,
+) -> Response {
+    if let Err(e) = check_auth(&state, &headers) {
+        return e;
     }
-
-    let Some(base_hash) = expected_base_hash else {
-        return (
-            StatusCode::CONFLICT,
-            Json(serde_json::json!({
-                "error": "conflict",
-                "message": "the server already has a vault and no expected_base_hash was sent; pull first and push with expected_base_hash (or send force=yes to deliberately overwrite -- the old version stays in history)",
-                "current_hash": current_hash
-            })),
-        )
-            .into_response();
-    };
-
-    if base_hash.is_empty() || !base_hash.chars().all(|c| c.is_ascii_hexdigit()) {
-        return (StatusCode::BAD_REQUEST, Json(serde_json::json!({"error": "invalid expected_base_hash"}))).into_response();
+    if req.paths.is_empty() {
+        return (StatusCode::BAD_REQUEST, Json(serde_json::json!({"error": "paths must not be empty"}))).into_response();
     }
-    let base_path = history.join(format!("{base_hash}.wks"));
-    let Ok(base_blob) = fs::read(&base_path).await else {
-        return (
-            StatusCode::CONFLICT,
-            Json(serde_json::json!({
-                "error": "conflict",
-                "message": "server does not have the base version (unknown hash, or deleted by an explicit prune); pull the full current version and re-merge manually. Your upload was saved in history.",
-                "current_hash": current_hash
-            })),
-        )
-            .into_response();
-    };
-
-    let merge_computation = (|| -> Result<(Vec<u8>, Vec<String>, FileMap)> {
-        let base_zip = decrypt(&state.cfg.vault_key, &base_blob)?;
-        let remote_zip = decrypt(&state.cfg.vault_key, &remote_blob)?;
-        let incoming_zip = decrypt(&state.cfg.vault_key, &uploaded)?;
-        let base_map = zip_to_map(&base_zip)?;
-        let remote_map = zip_to_map(&remote_zip)?;
-        let incoming_map = zip_to_map(&incoming_zip)?;
-        let merge = three_way_merge(&base_map, &remote_map, &incoming_map);
-        let merged_zip = map_to_zip(&merge.merged)?;
-        let merged_blob = encrypt(&state.cfg.vault_key, &merged_zip)?;
-        Ok((merged_blob, merge.conflicts, merge.merged))
-    })();
-
-    let (merged_blob, conflicts, merged_map) = match merge_computation {
-        Ok(v) => v,
-        Err(e) => return server_error(e),
-    };
-
-    let new_meta = match commit_version(storage, &meta, log, &merged_blob, "merged", &device_name).await {
-        Ok(m) => m,
-        Err(e) => return server_error(e),
-    };
-
-    let validation = validate_map(&merged_map);
-
-    Json(serde_json::json!({
-        "status": "merged",
-        "mode": "line-level-three-way-merge",
-        "conflicts": conflicts,
-        "meta": new_meta,
-        "validation": validation
-    }))
-    .into_response()
+    for p in &req.paths {
+        if !is_safe_rel_path(p) {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({"error": format!("invalid delete path: {p}")})),
+            )
+                .into_response();
+        }
+    }
+    let deletes: HashSet<String> = req.paths.into_iter().collect();
+    apply_additive_commit(
+        &state,
+        None,
+        FileMap::new(),
+        deletes,
+        req.expected_base_hash,
+        &req.device_name,
+        &req.message,
+        "delete",
+    )
+    .await
 }
 
 /* ------------------------------------------------------------------ */
@@ -1224,9 +1439,12 @@ async fn main() -> Result<()> {
         .allow_headers(Any);
 
     let app = Router::new()
+        .route("/health", get(health_handler))
         .route("/version", get(version_handler))
         .route("/pull", get(pull_handler))
-        .route("/push", post(push_handler))
+        .route("/commit", post(commit_handler))
+        .route("/push", post(commit_handler))
+        .route("/delete", post(delete_handler))
         .route("/history", get(history_handler))
         .route("/restore", post(restore_handler))
         .layer(cors)
@@ -1243,7 +1461,125 @@ mod tests {
     use super::*;
 
     fn entry(hash: &str, ts: u64) -> LogEntry {
-        LogEntry { version: 1, hash: hash.into(), size: 1, updated_at: format!("unix:{ts}"), mode: "x".into(), device_name: "d".into(), pruned: false }
+        LogEntry {
+            version: 1,
+            hash: hash.into(),
+            size: 1,
+            updated_at: format!("unix:{ts}"),
+            mode: "x".into(),
+            device_name: "d".into(),
+            message: String::new(),
+            pruned: false,
+        }
+    }
+
+    fn fmap(pairs: &[(&str, &str)]) -> FileMap {
+        pairs.iter().map(|(k, v)| (k.to_string(), v.as_bytes().to_vec())).collect()
+    }
+
+    #[test]
+    fn additive_commit_adds_new_file_and_keeps_missing_remote_files() {
+        let remote = fmap(&[("diary/a.md", "old A\n"), ("people/max.md", "Max\n")]);
+        let incoming = fmap(&[("diary/b.md", "new B\n")]);
+        let res = additive_commit_merge(None, &remote, &incoming, &HashSet::new());
+        assert_eq!(res.added, vec!["diary/b.md"]);
+        assert_eq!(res.deleted, Vec::<String>::new());
+        assert_eq!(res.kept, vec!["diary/a.md", "people/max.md"]);
+        assert_eq!(res.conflicts, Vec::<String>::new());
+        assert_eq!(res.merged.len(), 3);
+    }
+
+    #[test]
+    fn additive_commit_fast_forwards_modified_file_with_matching_base() {
+        let base = fmap(&[("diary/a.md", "v1\n"), ("diary/b.md", "keep\n")]);
+        let remote = base.clone();
+        let incoming = fmap(&[("diary/a.md", "v2\n")]);
+        let res = additive_commit_merge(Some(&base), &remote, &incoming, &HashSet::new());
+        assert_eq!(res.modified, vec!["diary/a.md"]);
+        assert_eq!(res.kept, vec!["diary/b.md"]);
+        assert_eq!(res.deleted, Vec::<String>::new());
+        assert_eq!(res.merged["diary/a.md"], b"v2\n");
+    }
+
+    #[test]
+    fn additive_commit_line_level_merges_concurrent_edits() {
+        let base = fmap(&[("diary/a.md", "line1\nline2\nline3\n")]);
+        let remote = fmap(&[("diary/a.md", "LINE1\nline2\nline3\n")]);
+        let incoming = fmap(&[("diary/a.md", "line1\nline2\nLINE3\n")]);
+        let res = additive_commit_merge(Some(&base), &remote, &incoming, &HashSet::new());
+        assert_eq!(res.conflicts, Vec::<String>::new());
+        assert_eq!(res.modified, vec!["diary/a.md"]);
+        assert_eq!(std::str::from_utf8(&res.merged["diary/a.md"]).unwrap(), "LINE1\nline2\nLINE3\n");
+    }
+
+    #[test]
+    fn additive_commit_line_level_merges_insert_top_and_append_bottom() {
+        let base = fmap(&[("diary/a.md", "middle\n")]);
+        let remote = fmap(&[("diary/a.md", "top\nmiddle\n")]);
+        let incoming = fmap(&[("diary/a.md", "middle\nbottom\n")]);
+        let res = additive_commit_merge(Some(&base), &remote, &incoming, &HashSet::new());
+        assert_eq!(res.conflicts, Vec::<String>::new());
+        let text = std::str::from_utf8(&res.merged["diary/a.md"]).unwrap();
+        assert!(text.contains("top\n"));
+        assert!(text.contains("middle\n"));
+        assert!(text.contains("bottom\n"));
+    }
+
+    #[test]
+    fn additive_commit_reports_conflict_on_overlapping_lines() {
+        let base = fmap(&[("diary/a.md", "line1\nline2\n")]);
+        let remote = fmap(&[("diary/a.md", "REMOTE\nline2\n")]);
+        let incoming = fmap(&[("diary/a.md", "INCOMING\nline2\n")]);
+        let res = additive_commit_merge(Some(&base), &remote, &incoming, &HashSet::new());
+        assert_eq!(res.conflicts, vec!["diary/a.md"]);
+        let text = std::str::from_utf8(&res.merged["diary/a.md"]).unwrap();
+        assert!(text.contains("<<<<<<<"));
+        assert!(text.contains("REMOTE"));
+        assert!(text.contains("INCOMING"));
+    }
+
+    #[test]
+    fn additive_commit_deletes_only_when_explicitly_requested_with_clean_base() {
+        let base = fmap(&[("diary/a.md", "A\n"), ("diary/b.md", "B\n")]);
+        let remote = base.clone();
+        let deletes = HashSet::from(["diary/a.md".to_string()]);
+        let res = additive_commit_merge(Some(&base), &remote, &FileMap::new(), &deletes);
+        assert_eq!(res.deleted, vec!["diary/a.md"]);
+        assert_eq!(res.kept, vec!["diary/b.md"]);
+        assert!(res.conflicts.is_empty());
+        assert!(!res.merged.contains_key("diary/a.md"));
+        assert!(res.merged.contains_key("diary/b.md"));
+    }
+
+    #[test]
+    fn additive_commit_keeps_file_and_conflicts_when_delete_races_with_edit() {
+        let base = fmap(&[("diary/a.md", "old\n")]);
+        let remote = fmap(&[("diary/a.md", "edited on server\n")]);
+        let deletes = HashSet::from(["diary/a.md".to_string()]);
+        let res = additive_commit_merge(Some(&base), &remote, &FileMap::new(), &deletes);
+        assert!(res.deleted.is_empty());
+        assert_eq!(res.conflicts.len(), 1);
+        assert_eq!(res.merged["diary/a.md"], b"edited on server\n");
+    }
+
+    #[test]
+    fn additive_commit_keeps_file_and_conflicts_when_delete_has_no_base() {
+        let remote = fmap(&[("diary/a.md", "data\n")]);
+        let deletes = HashSet::from(["diary/a.md".to_string()]);
+        let res = additive_commit_merge(None, &remote, &FileMap::new(), &deletes);
+        assert!(res.deleted.is_empty());
+        assert_eq!(res.conflicts.len(), 1);
+        assert_eq!(res.merged["diary/a.md"], b"data\n");
+    }
+
+    #[test]
+    fn path_safety_rejects_traversal_and_absolute_paths() {
+        assert!(is_safe_rel_path("diary/2026-08-03.md"));
+        assert!(!is_safe_rel_path(""));
+        assert!(!is_safe_rel_path("/etc/passwd"));
+        assert!(!is_safe_rel_path("../secret.md"));
+        assert!(!is_safe_rel_path("diary/../secret.md"));
+        assert!(!is_safe_rel_path("diary\\win.md"));
     }
 
     #[test]
